@@ -2078,17 +2078,29 @@ def apply_bottom_bc(model, assembly, inst_inner, inst_core, inst_outer,
 
 def apply_thermal_field(model, assembly, inst_inner, inst_core, inst_outer,
                         step_name):
-    """Apply thermal predefined field for ascent heating.
+    """Apply thermal predefined field for pre-launch ground inspection.
 
-    Ground inspection scenario with residual cure stress:
+    Both reference and inspection temperatures are set at Initial step so
+    that thermal equilibrium (residual cure stress) is established before
+    the GW Explicit step begins.  No temperature ramp occurs during
+    Step-Wave, avoiding thermal displacement that would mask the GW signal.
+
     - Reference: 180°C (autoclave cure, stress-free state)
     - Outer skin: 40°C (solar exposure at launch site)
     - Core: 32°C (through-thickness average)
     - Inner skin: 25°C (shaded, near ambient)
     ΔT from cure ≈ -140 to -155°C → residual stress from CTE mismatch
     """
-    # Initial temperature (reference for thermal strain)
-    for inst in [inst_inner, inst_core, inst_outer]:
+    # Set actual inspection temperatures at Initial step.
+    # Abaqus computes thermal strain as alpha * (T - T_ref) using the
+    # material expansion reference temperature, so we only need to set
+    # the actual temperature field here.
+    temp_pairs = [
+        (inst_inner, TEMP_INNER),
+        (inst_core, TEMP_CORE),
+        (inst_outer, TEMP_OUTER),
+    ]
+    for inst, temp in temp_pairs:
         try:
             all_nodes = inst.nodes
             node_set = assembly.Set(
@@ -2100,33 +2112,11 @@ def apply_thermal_field(model, assembly, inst_inner, inst_core, inst_outer,
                 region=node_set,
                 distributionType=UNIFORM,
                 crossSectionDistribution=CONSTANT_THROUGH_THICKNESS,
-                magnitudes=(TEMP_REF,))
+                magnitudes=(temp,))
         except Exception as e:
             print("  Thermal init warning (%s): %s" % (inst.name, str(e)[:60]))
 
-    # Step temperature field
-    temp_pairs = [
-        (inst_inner, TEMP_INNER),
-        (inst_core, TEMP_CORE),
-        (inst_outer, TEMP_OUTER),
-    ]
-    for inst, temp in temp_pairs:
-        try:
-            all_nodes = inst.nodes
-            node_set = assembly.Set(
-                nodes=all_nodes,
-                name='TempStep-%s' % inst.name.replace('-1', ''))
-            model.Temperature(
-                name='Temp-Step-%s' % inst.name.replace('-1', ''),
-                createStepName=step_name,
-                region=node_set,
-                distributionType=UNIFORM,
-                crossSectionDistribution=CONSTANT_THROUGH_THICKNESS,
-                magnitudes=(temp,))
-        except Exception as e:
-            print("  Thermal step warning (%s): %s" % (inst.name, str(e)[:60]))
-
-    print("Thermal field: Inner=%.0f°C, Core=%.0f°C, Outer=%.0f°C (ref=%.0f°C)" %
+    print("Thermal field (Initial): Inner=%.0f°C, Core=%.0f°C, Outer=%.0f°C (ref=%.0f°C)" %
           (TEMP_INNER, TEMP_CORE, TEMP_OUTER, TEMP_REF))
 
 

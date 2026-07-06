@@ -341,6 +341,8 @@ def compute_group_velocity(result, sensor_offsets=None):
     """Estimate group velocity from peak arrival times.
 
     Uses actual sensor coordinates from ODB if available.
+    Handles 2D grid sensor layouts by grouping sensors into rows
+    (same z/y position) and computing velocity within each row.
     """
     if result is None:
         return []
@@ -396,30 +398,69 @@ def compute_group_velocity(result, sensor_offsets=None):
         print("  Sensor %d (%s=%.1f mm): peak at t=%.3e s, %s_max=%.3e" % (
             sid, pos_label, x_pos, t_peak, disp_label, max_abs))
 
-    # Velocity from consecutive sensor pairs (skip sensor at excitation)
-    print("\n  Group velocity (from sensor pairs):")
+    # Group sensors into rows (same x position = same row in grid layout)
+    # Detect 2D grid: check if x positions repeat
     sids = sorted(sensor_data.keys())
+    x_values = [actual_offsets.get(sid, 0.0) for sid in sids]
+    unique_x = sorted(set(round(x, 1) for x in x_values))
+
+    # Build rows: group sensors by z/y coordinate (sensors with same x pattern)
+    # Detect grid by checking if x positions repeat periodically
+    n_cols = len(unique_x)
+    is_grid = (len(sids) > n_cols and len(sids) % n_cols == 0)
+
+    if is_grid:
+        n_rows = len(sids) // n_cols
+        print("\n  Detected %dx%d sensor grid (%d cols x %d rows)" % (
+            n_cols, n_rows, n_cols, n_rows))
+        # Group sensors into rows (consecutive n_cols sensors = one row)
+        rows = []
+        for r in range(n_rows):
+            row_sids = sids[r * n_cols:(r + 1) * n_cols]
+            # Sort by x position within each row
+            row_sids.sort(key=lambda s: actual_offsets.get(s, 0.0))
+            rows.append(row_sids)
+    else:
+        # Single row (1D array)
+        rows = [sids]
+
+    # Velocity from consecutive sensor pairs within each row
+    print("\n  Group velocity (from sensor pairs):")
     velocities = []
-    for j in range(len(sids) - 1):
-        sid1, sid2 = sids[j], sids[j + 1]
-        x1 = actual_offsets.get(sid1, 0.0)
-        x2 = actual_offsets.get(sid2, 0.0)
-        dt = peak_times[sid2] - peak_times[sid1]
-        dx = x2 - x1  # mm
-        if abs(dx) < 1.0:
-            print("    Sensor %d->%d: dx~0 (same position), skip" % (sid1, sid2))
-            continue
-        if abs(dt) > 1e-10:
-            v = dx / dt / 1000.0  # m/s
-            velocities.append(v)
-            print("    Sensor %d->%d: dx=%.0f mm, dt=%.3e s -> v=%.0f m/s" % (
-                sid1, sid2, dx, dt, v))
-        else:
-            print("    Sensor %d->%d: dt~0 (near-field)" % (sid1, sid2))
+    for row_idx, row_sids in enumerate(rows):
+        for j in range(len(row_sids) - 1):
+            sid1, sid2 = row_sids[j], row_sids[j + 1]
+            x1 = actual_offsets.get(sid1, 0.0)
+            x2 = actual_offsets.get(sid2, 0.0)
+            dt = peak_times[sid2] - peak_times[sid1]
+            dx = x2 - x1  # mm
+            if abs(dx) < 1.0:
+                continue
+            if abs(dt) > 1e-10:
+                v = dx / dt / 1000.0  # m/s
+                velocities.append(v)
+                if not is_grid or row_idx == 0:
+                    print("    Sensor %d->%d: dx=%.0f mm, dt=%.3e s -> v=%.0f m/s" % (
+                        sid1, sid2, dx, dt, v))
+            else:
+                if not is_grid or row_idx == 0:
+                    print("    Sensor %d->%d: dt~0 (near-field)" % (sid1, sid2))
+        if is_grid and row_idx == 0:
+            print("    ... (%d more rows)" % (len(rows) - 1))
 
     if velocities:
-        v_avg = sum(velocities) / len(velocities)
-        print("\n  Average group velocity: %.0f m/s" % v_avg)
+        # Filter outliers (> 5x theory) for more robust estimate
+        v_theory = 1550.0
+        v_filtered = [v for v in velocities if abs(v) < v_theory * 5]
+        if v_filtered:
+            v_avg = sum(v_filtered) / len(v_filtered)
+            n_outliers = len(velocities) - len(v_filtered)
+            print("\n  Average group velocity: %.0f m/s (%d pairs, %d outliers removed)" % (
+                v_avg, len(v_filtered), n_outliers))
+        else:
+            v_avg = sum(velocities) / len(velocities)
+            print("\n  Average group velocity: %.0f m/s (unfiltered, %d pairs)" % (
+                v_avg, len(velocities)))
         print("  Theory (A0 at 50 kHz):  ~1550 m/s")
         print("  Deviation: %.1f%%" % (abs(v_avg - 1550) / 1550 * 100))
     return velocities

@@ -163,10 +163,9 @@ def evaluate_model(model, dataloader, device, residual=True):
             healthy = batch['healthy'].to(device)
             pred = model(params, healthy)
 
-            if residual:
-                target = batch['defect_full'].to(device)
-            else:
-                target = batch['target'].to(device)
+            # When residual=True, model returns healthy + delta (full waveform)
+            # Compare with defect_full for physical evaluation
+            target = batch['defect_full'].to(device)
 
             all_pred.append(pred.cpu())
             all_target.append(target.cpu())

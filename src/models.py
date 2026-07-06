@@ -897,6 +897,265 @@ class MultiTaskWrapper(nn.Module):
         return node_logits, reg_out
 
 
+# =========================================================================
+# Graph Mamba — Selective SSM + Local GNN Hybrid
+# =========================================================================
+class _SelectiveSSM(nn.Module):
+    """Selective State Space Model (S6) block — core Mamba mechanism.
+
+    Input-dependent parameters B, C, dt enable content-aware selection.
+    Uses sequential scan (pure PyTorch). For production, swap to
+    mamba-ssm CUDA kernels.
+    """
+
+    def __init__(self, d_model, d_state=16, d_conv=4, expand=2):
+        super().__init__()
+        self.d_model = d_model
+        self.d_state = d_state
+        self.d_inner = d_model * expand
+
+        self.in_proj = nn.Linear(d_model, self.d_inner * 2, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.d_inner, self.d_inner,
+            kernel_size=d_conv, padding=d_conv - 1,
+            groups=self.d_inner,
+        )
+
+        A = torch.arange(1, d_state + 1, dtype=torch.float32
+                         ).unsqueeze(0).expand(self.d_inner, -1)
+        self.A_log = nn.Parameter(torch.log(A))
+
+        self.x_proj = nn.Linear(self.d_inner, d_state * 2 + 1, bias=False)
+        self.dt_proj = nn.Linear(1, self.d_inner, bias=True)
+        self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
+
+    def forward(self, x):
+        """x: (batch, seq_len, d_model) -> (batch, seq_len, d_model)"""
+        batch, seq_len, _ = x.shape
+        xz = self.in_proj(x)
+        x_ssm, z = xz.chunk(2, dim=-1)
+
+        x_ssm = x_ssm.transpose(1, 2)
+        x_ssm = self.conv1d(x_ssm)[:, :, :seq_len]
+        x_ssm = x_ssm.transpose(1, 2)
+        x_ssm = F.silu(x_ssm)
+
+        x_dbl = self.x_proj(x_ssm)
+        B = x_dbl[:, :, :self.d_state]
+        C = x_dbl[:, :, self.d_state:2 * self.d_state]
+        dt = F.softplus(self.dt_proj(x_dbl[:, :, -1:]))
+
+        A = -torch.exp(self.A_log)
+        y = self._selective_scan(x_ssm, A, B, C, dt)
+        y = y * F.silu(z)
+        return self.out_proj(y)
+
+    def _selective_scan(self, u, A, B, C, dt):
+        batch, seq_len, d_inner = u.shape
+        state = torch.zeros(batch, d_inner, self.d_state, device=u.device)
+        outputs = []
+        for t in range(seq_len):
+            dt_t = dt[:, t, :].unsqueeze(-1)
+            A_bar = torch.exp(dt_t * A.unsqueeze(0))
+            B_bar = dt_t * B[:, t, :].unsqueeze(1).expand(-1, d_inner, -1)
+            state = A_bar * state + B_bar * u[:, t, :].unsqueeze(-1)
+            y_t = (state * C[:, t, :].unsqueeze(1)).sum(dim=-1)
+            outputs.append(y_t)
+        return torch.stack(outputs, dim=1)
+
+
+class _GraphMambaBlock(nn.Module):
+    """Single Graph Mamba block: SSM (global) + GAT (local) + gated fusion."""
+
+    def __init__(self, d_model, d_state=16, heads=4, dropout=0.1,
+                 edge_attr_dim=0):
+        super().__init__()
+        self.norm_ssm = nn.LayerNorm(d_model)
+        self.ssm = _SelectiveSSM(d_model, d_state)
+
+        self.norm_local = nn.LayerNorm(d_model)
+        self.local_conv = GATConv(
+            d_model, d_model, heads=1, concat=False, dropout=dropout,
+            edge_dim=edge_attr_dim if edge_attr_dim > 0 else None,
+        )
+        self.edge_attr_dim = edge_attr_dim
+
+        self.gate = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.Sigmoid(),
+        )
+        self.ffn = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x, edge_index, edge_attr, batch, seq_order, inv_order):
+        """
+        Args:
+            x: (N_total, d_model) flat node features
+            edge_index: (2, E) PyG edge index
+            edge_attr: (E, edge_dim) or None
+            batch: (N_total,) graph membership
+            seq_order: list of (N_i,) tensors — BFS order per graph
+            inv_order: list of (N_i,) tensors — inverse BFS order
+        """
+        # --- Local branch (GAT) ---
+        h_local = self.norm_local(x)
+        if self.edge_attr_dim > 0 and edge_attr is not None:
+            h_local = self.local_conv(h_local, edge_index, edge_attr=edge_attr)
+        else:
+            h_local = self.local_conv(h_local, edge_index)
+
+        # --- Global branch (SSM on BFS-ordered sequences) ---
+        h_normed = self.norm_ssm(x)
+        unique_graphs = batch.unique()
+        h_ssm = torch.zeros_like(x)
+        for g_id in unique_graphs:
+            mask = (batch == g_id)
+            idx = int(g_id.item())
+            h_g = h_normed[mask]
+            # Reorder to BFS sequence
+            h_g_seq = h_g[seq_order[idx]].unsqueeze(0)  # (1, N_g, d)
+            out_seq = self.ssm(h_g_seq).squeeze(0)       # (N_g, d)
+            # Restore original order
+            h_ssm[mask] = out_seq[inv_order[idx]]
+
+        # --- Gated fusion ---
+        gate = self.gate(torch.cat([h_local, h_ssm], dim=-1))
+        h_fused = gate * h_local + (1.0 - gate) * h_ssm
+
+        # Residual + FFN
+        x = x + h_fused
+        x = x + self.ffn(x)
+        return x
+
+
+def _bfs_order(edge_index, num_nodes, start=0):
+    """Compute BFS traversal order from a given start node.
+
+    Returns:
+        order: (num_nodes,) tensor — BFS visit order
+        inv_order: (num_nodes,) tensor — inverse mapping
+    """
+    adj = [[] for _ in range(num_nodes)]
+    src, dst = edge_index[0].tolist(), edge_index[1].tolist()
+    for s, d in zip(src, dst):
+        adj[s].append(d)
+
+    visited = torch.zeros(num_nodes, dtype=torch.bool)
+    order = []
+    queue = [start]
+    visited[start] = True
+
+    while queue:
+        node = queue.pop(0)
+        order.append(node)
+        for nb in adj[node]:
+            if not visited[nb]:
+                visited[nb] = True
+                queue.append(nb)
+
+    # Handle disconnected components
+    if len(order) < num_nodes:
+        for i in range(num_nodes):
+            if not visited[i]:
+                order.append(i)
+
+    order = torch.tensor(order, dtype=torch.long)
+    inv_order = torch.empty_like(order)
+    inv_order[order] = torch.arange(num_nodes)
+    return order, inv_order
+
+
+class GraphMambaModel(nn.Module):
+    """Graph Mamba: Selective SSM + Local GAT hybrid for node classification.
+
+    Architecture:
+    - Input projection: linear -> d_model
+    - Stacked GraphMambaBlocks:
+        - Local: single-head GAT for neighborhood structure
+        - Global: Selective SSM (Mamba) on BFS-ordered node sequence
+        - Gated fusion + FFN with residual
+    - Classification head
+
+    Advantages over Graph Transformer:
+    - O(N) complexity vs O(N^2) for attention
+    - Long-range dependency via state-space propagation
+    - Efficient for large FEM meshes (>50K nodes)
+    """
+
+    def __init__(self, in_channels, hidden_channels=128, num_classes=2,
+                 num_layers=4, dropout=0.1, edge_attr_dim=0,
+                 d_state=16, use_residual=False):
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(in_channels, hidden_channels),
+            nn.ReLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+        )
+
+        self.blocks = nn.ModuleList([
+            _GraphMambaBlock(
+                hidden_channels, d_state=d_state, heads=4,
+                dropout=dropout, edge_attr_dim=edge_attr_dim,
+            )
+            for _ in range(num_layers)
+        ])
+
+        self.head = nn.Sequential(
+            nn.LayerNorm(hidden_channels),
+            nn.Linear(hidden_channels, hidden_channels // 2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_channels // 2, num_classes),
+        )
+
+        # Cache BFS orders to avoid recomputation
+        self._bfs_cache = {}
+
+    def _get_bfs_orders(self, edge_index, batch, num_nodes):
+        """Get BFS orders for each graph in the batch."""
+        unique_graphs = batch.unique()
+        seq_orders = {}
+        inv_orders = {}
+
+        for g_id in unique_graphs:
+            idx = int(g_id.item())
+            mask = (batch == g_id)
+            node_indices = mask.nonzero(as_tuple=True)[0]
+            n_nodes = node_indices.size(0)
+            offset = node_indices[0].item()
+
+            # Extract subgraph edge_index (local indices)
+            edge_mask = mask[edge_index[0]] & mask[edge_index[1]]
+            local_ei = edge_index[:, edge_mask] - offset
+
+            order, inv_order = _bfs_order(local_ei, n_nodes, start=0)
+            seq_orders[idx] = order.to(edge_index.device)
+            inv_orders[idx] = inv_order.to(edge_index.device)
+
+        return seq_orders, inv_orders
+
+    def forward(self, x, edge_index, edge_attr=None, batch=None):
+        if batch is None:
+            batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
+
+        h = self.input_proj(x)
+
+        seq_orders, inv_orders = self._get_bfs_orders(
+            edge_index, batch, x.size(0))
+
+        for block in self.blocks:
+            h = block(h, edge_index, edge_attr, batch,
+                      seq_orders, inv_orders)
+
+        return self.head(h)
+
+
 MODEL_REGISTRY = {
     'gcn': GCNModel,
     'gat': GATModel,
@@ -906,6 +1165,7 @@ MODEL_REGISTRY = {
     'lgsta': LocalGlobalAttentionGNN,
     'meshgnn': MeshGNNModel,
     'transolver': TransolverModel,
+    'mamba': GraphMambaModel,
 }
 
 if _MULTISCALE_AVAILABLE:
@@ -939,7 +1199,7 @@ def build_model(arch, in_channels, edge_attr_dim=0, task='node_cls',
                          (arch, list(MODEL_REGISTRY.keys())))
 
     cls = MODEL_REGISTRY[arch]
-    if arch in ('gat', 'gatv2', 'lgsta', 'meshgnn', 'multiscale', 'transolver'):
+    if arch in ('gat', 'gatv2', 'lgsta', 'meshgnn', 'multiscale', 'transolver', 'mamba'):
         backbone = cls(in_channels, edge_attr_dim=edge_attr_dim, **kwargs)
     elif arch == 'gps':
         kwargs.pop('use_residual', None)
@@ -948,7 +1208,6 @@ def build_model(arch, in_channels, edge_attr_dim=0, task='node_cls',
         backbone = cls(in_channels, **kwargs)
 
     if task == 'multitask':
-        # Infer actual embedding dim from the backbone's classification head
         head = backbone.head
         if isinstance(head, nn.Linear):
             embed_dim = head.in_features

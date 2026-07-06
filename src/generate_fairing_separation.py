@@ -55,11 +55,12 @@ ADAPTER_HEIGHT = 100.0    # mm
 ADAPTER_T = 10.0          # mm, shell thickness
 
 # PSS (Payload Support Structure) — CFRP/Al-HC sandwich cylinder
-PSS_RADIUS = 833.0        # mm, inner radius (PAF-1666SC)
+# Based on: JAXA H3 PAF-1666SC interface (diam ~1666 mm)
+PSS_RADIUS = 833.0        # mm, inner radius
 PSS_HEIGHT = 600.0        # mm, cylinder height
-PSS_CORE_T = 25.0         # mm, honeycomb core thickness
+PSS_CORE_T = 25.0         # mm, honeycomb core thickness (thinner than fairing)
 PSS_FACE_T = 1.0          # mm, CFRP skin thickness (each)
-PSS_Z_BOTTOM = 200.0      # mm, bottom of PSS above adapter base
+PSS_Z_BOTTOM = 200.0      # mm, bottom of PSS above adapter base (sits on 2nd stage)
 
 # ==============================================================================
 # CONSTANTS — Materials (same as generate_gw_fairing.py)
@@ -421,12 +422,19 @@ def create_adapter_ring(model, z_bottom=0.0, sweep_angle=180.0):
     return p_adapter
 
 
-def create_pss(model, sweep_angle=360.0):
+def create_pss(model, sweep_angle=360.0, debond_angle=0.0, debond_z_center=None):
     """Create PSS (Payload Support Structure) as sandwich cylinder.
 
-    The PSS carries the satellite. In the F8 accident, pre-existing
-    debonding propagated under separation shock → structural failure
-    within 62 ms.
+    The PSS is a CFRP/Al-Honeycomb sandwich cylinder that sits inside the
+    fairing, carrying the satellite. In the F8 accident, pre-existing
+    debonding in the PSS propagated under separation shock and caused
+    structural failure within 62 ms.
+
+    Args:
+        model: Abaqus model
+        sweep_angle: angular sweep (360=full, 180=half for quarter model)
+        debond_angle: angular extent of pre-existing debonding (0=none)
+        debond_z_center: z-center of debond region (None=mid-height)
 
     Returns:
         (p_inner, p_core, p_outer) Part objects
@@ -437,18 +445,19 @@ def create_pss(model, sweep_angle=360.0):
     z_min = PSS_Z_BOTTOM
     z_max = PSS_Z_BOTTOM + PSS_HEIGHT
 
-    # Inner skin (shell)
+    # --- Inner skin (shell) ---
     s1 = model.ConstrainedSketch(name='sk-pss-inner', sheetSize=20000.0)
     s1.setPrimaryObject(option=STANDALONE)
     s1.ConstructionLine(point1=(0.0, -100.0), point2=(0.0, z_max + 100.0))
     s1.Line(point1=(r_inner, z_min), point2=(r_inner, z_max))
+
     p_inner = model.Part(name='PSS-InnerSkin', dimensionality=THREE_D,
                          type=DEFORMABLE_BODY)
     p_inner.BaseShellRevolve(sketch=s1, angle=sweep_angle,
                              flipRevolveDirection=OFF)
     s1.unsetPrimaryObject()
 
-    # Core (solid)
+    # --- Core (solid) ---
     s2 = model.ConstrainedSketch(name='sk-pss-core', sheetSize=20000.0)
     s2.setPrimaryObject(option=STANDALONE)
     s2.ConstructionLine(point1=(0.0, -100.0), point2=(0.0, z_max + 100.0))
@@ -456,17 +465,19 @@ def create_pss(model, sweep_angle=360.0):
     s2.Line(point1=(r_core_inner, z_max), point2=(r_core_outer, z_max))
     s2.Line(point1=(r_core_outer, z_max), point2=(r_core_outer, z_min))
     s2.Line(point1=(r_core_outer, z_min), point2=(r_core_inner, z_min))
+
     p_core = model.Part(name='PSS-Core', dimensionality=THREE_D,
                         type=DEFORMABLE_BODY)
     p_core.BaseSolidRevolve(sketch=s2, angle=sweep_angle,
                             flipRevolveDirection=OFF)
     s2.unsetPrimaryObject()
 
-    # Outer skin (shell)
+    # --- Outer skin (shell) ---
     s3 = model.ConstrainedSketch(name='sk-pss-outer', sheetSize=20000.0)
     s3.setPrimaryObject(option=STANDALONE)
     s3.ConstructionLine(point1=(0.0, -100.0), point2=(0.0, z_max + 100.0))
     s3.Line(point1=(r_core_outer, z_min), point2=(r_core_outer, z_max))
+
     p_outer = model.Part(name='PSS-OuterSkin', dimensionality=THREE_D,
                          type=DEFORMABLE_BODY)
     p_outer.BaseShellRevolve(sketch=s3, angle=sweep_angle,
@@ -535,7 +546,8 @@ def create_assembly(model, parts_Q1, parts_Q2, p_adapter, p_pss=None,
 # ==============================================================================
 
 def create_skin_core_ties(model, assembly, instances):
-    """Tie inner/outer skins to core for each quarter."""
+    """Tie inner/outer skins to core for each quarter and PSS."""
+    # Fairing quarters
     for qid in ['Q1', 'Q2']:
         inst_inner = instances['%s-InnerSkin' % qid]
         inst_core = instances['%s-Core' % qid]
@@ -570,24 +582,33 @@ def create_skin_core_ties(model, assembly, instances):
 
     # PSS ties (if PSS exists)
     if 'PSS-Core' in instances:
-        inst_pi = instances['PSS-InnerSkin']
-        inst_pc = instances['PSS-Core']
-        inst_po = instances['PSS-OuterSkin']
+        inst_inner = instances['PSS-InnerSkin']
+        inst_core = instances['PSS-Core']
+        inst_outer = instances['PSS-OuterSkin']
 
-        surf_pi = assembly.Surface(name='Surf-PSS-InnerSkin',
-                                   side1Faces=inst_pi.faces)
-        surf_pc = assembly.Surface(name='Surf-PSS-Core',
-                                   side1Faces=inst_pc.faces)
+        surf_inner = assembly.Surface(
+            name='Surf-PSS-InnerSkin',
+            side1Faces=inst_inner.faces)
+        surf_core = assembly.Surface(
+            name='Surf-PSS-Core',
+            side1Faces=inst_core.faces)
+
         model.Tie(name='Tie-PSS-InnerToCore',
-                  main=surf_pc, secondary=surf_pi,
-                  positionToleranceMethod=COMPUTED, adjust=ON,
+                  main=surf_core,
+                  secondary=surf_inner,
+                  positionToleranceMethod=COMPUTED,
+                  adjust=ON,
                   tieRotations=ON)
 
-        surf_po = assembly.Surface(name='Surf-PSS-OuterSkin',
-                                   side1Faces=inst_po.faces)
+        surf_outer = assembly.Surface(
+            name='Surf-PSS-OuterSkin',
+            side1Faces=inst_outer.faces)
+
         model.Tie(name='Tie-PSS-OuterToCore',
-                  main=surf_pc, secondary=surf_po,
-                  positionToleranceMethod=COMPUTED, adjust=ON,
+                  main=surf_core,
+                  secondary=surf_outer,
+                  positionToleranceMethod=COMPUTED,
+                  adjust=ON,
                   tieRotations=ON)
 
 
@@ -799,10 +820,11 @@ def apply_adapter_bc(model, assembly, instances):
         createStepName='Initial',
         region=region)
 
-    # Fix PSS bottom edge (attached to 2nd stage)
+    # Fix PSS bottom edge (attached to 2nd stage) if PSS exists
     if 'PSS-Core' in instances:
         for suffix in ['InnerSkin', 'Core', 'OuterSkin']:
             inst = instances['PSS-%s' % suffix]
+            # Select bottom-edge nodes (y ≈ PSS_Z_BOTTOM)
             bottom_nodes = inst.nodes.getByBoundingBox(
                 xMin=-5000.0, xMax=5000.0,
                 yMin=PSS_Z_BOTTOM - 1.0, yMax=PSS_Z_BOTTOM + 1.0,
@@ -1318,15 +1340,15 @@ def generate_model(job_name,
         model, parts_Q1, parts_Q2, p_adapter, p_pss, sector_angle)
 
     # 5. Mesh
-    print("[5/8] Meshing (seed=%.0f mm)..." % mesh_seed)
+    print("[5/9] Meshing (seed=%.0f mm)..." % mesh_seed)
     generate_mesh(assembly, instances, mesh_seed)
 
     # 6. Ties (skin-core bonding)
-    print("[6/8] Creating ties and constraints...")
+    print("[6/9] Creating ties and constraints...")
     create_skin_core_ties(model, assembly, instances)
 
     # 7. Steps, loads, BCs
-    print("[7/8] Creating steps, loads, and BCs...")
+    print("[7/9] Creating steps, loads, and BCs...")
     create_steps(model, t_preload, t_separation)
     apply_gravity(model, assembly)
     apply_adapter_bc(model, assembly, instances)
@@ -1334,7 +1356,7 @@ def generate_model(job_name,
     setup_outputs(model)
 
     # 8. Write INP and post-process
-    print("[8/8] Writing INP...")
+    print("[8/9] Writing INP...")
     inp_dir = os.getcwd()
     job = mdb.Job(name=job_name, model='Model-1',
                   description='Fairing separation dynamics',

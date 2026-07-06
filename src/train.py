@@ -447,7 +447,7 @@ def train_epoch(model, loader, optimizer, criterion, device, num_classes=2,
                 node_drop_rate=0.0,
                 lambda_smooth=0.0, lambda_stress=0.0, lambda_connected=0.0,
                 lambda_eq=0.0,
-                stress_dim=18,
+                stress_dim=18, scaler=None,
                 task='node_cls', reg_weight=1.0, reg_norm_scale=5000.0):
     model.train()
     total_loss = 0.0
@@ -455,6 +455,7 @@ def train_epoch(model, loader, optimizer, criterion, device, num_classes=2,
     all_logits, all_targets = [], []
     use_node_weights = (boundary_weight > 1.0 or defect_weight > 1.0)
     n_batches = 0
+    use_amp = scaler is not None
 
     for batch in loader:
         batch = batch.to(device)
@@ -472,44 +473,48 @@ def train_epoch(model, loader, optimizer, criterion, device, num_classes=2,
         if feature_mask_rate > 0:
             x = mask_features(x, feature_mask_rate)
         ei, ea = drop_edge(batch.edge_index, batch.edge_attr, drop_edge_rate) if drop_edge_rate > 0 else (batch.edge_index, batch.edge_attr)
-        raw_out = model(x, ei, ea, batch.batch)
-        # Multi-task: model returns (node_logits, reg_out)
-        if isinstance(raw_out, tuple):
-            out, reg_out = raw_out
-            reg_gt = compute_batch_centroids(batch, reg_norm_scale)
-            reg_loss = F.mse_loss(reg_out, reg_gt)
+        with torch.amp.autocast('cuda', enabled=use_amp):
+            raw_out = model(x, ei, ea, batch.batch)
+            if isinstance(raw_out, tuple):
+                out, reg_out = raw_out
+                reg_gt = compute_batch_centroids(batch, reg_norm_scale)
+                reg_loss = F.mse_loss(reg_out, reg_gt)
+            else:
+                out = raw_out
+                reg_loss = None
+            if use_node_weights:
+                node_w = build_node_weights(batch, boundary_weight, defect_weight)
+                loss = _compute_weighted_loss(criterion, out, batch.y, node_w)
+            else:
+                loss = criterion(out, batch.y)
+            if reg_loss is not None:
+                loss = loss + reg_weight * reg_loss
+            if lambda_smooth > 0:
+                l_s = spatial_smoothness_loss(out, ei)
+                loss = loss + lambda_smooth * l_s
+                total_physics['smooth'] += l_s.item()
+            if lambda_stress > 0:
+                l_st = stress_gradient_loss(out, x, ei, stress_dim=stress_dim)
+                loss = loss + lambda_stress * l_st
+                total_physics['stress'] += l_st.item()
+            if lambda_connected > 0:
+                l_c = connected_component_penalty(out, ei)
+                loss = loss + lambda_connected * l_c
+                total_physics['connected'] += l_c.item()
+            if lambda_eq > 0:
+                l_eq = stress_equilibrium_loss(out, x, ei)
+                loss = loss + lambda_eq * l_eq
+                total_physics['eq'] = total_physics.get('eq', 0.0) + l_eq.item()
+        if use_amp:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
         else:
-            out = raw_out
-            reg_loss = None
-        if use_node_weights:
-            node_w = build_node_weights(batch, boundary_weight, defect_weight)
-            loss = _compute_weighted_loss(criterion, out, batch.y, node_w)
-        else:
-            loss = criterion(out, batch.y)
-        if reg_loss is not None:
-            loss = loss + reg_weight * reg_loss
-        # Physics-informed losses
-        if lambda_smooth > 0:
-            l_s = spatial_smoothness_loss(out, ei)
-            loss = loss + lambda_smooth * l_s
-            total_physics['smooth'] += l_s.item()
-        if lambda_stress > 0:
-            l_st = stress_gradient_loss(out, x, ei, stress_dim=stress_dim)
-            loss = loss + lambda_stress * l_st
-            total_physics['stress'] += l_st.item()
-        if lambda_connected > 0:
-            l_c = connected_component_penalty(out, ei)
-            loss = loss + lambda_connected * l_c
-            total_physics['connected'] += l_c.item()
-        if lambda_eq > 0:
-            l_eq = stress_equilibrium_loss(out, x, ei)
-            loss = loss + lambda_eq * l_eq
-            total_physics['eq'] = total_physics.get('eq', 0.0) + l_eq.item()
-        loss.backward()
-        optimizer.step()
+            loss.backward()
+            optimizer.step()
 
         total_loss += loss.item() * batch.num_graphs
-        all_logits.append(out.detach())
+        all_logits.append(out.detach().float())
         all_targets.append(batch.y.detach())
         n_batches += 1
 
@@ -531,7 +536,7 @@ def train_epoch_subgraph(model, train_data, sampler, optimizer, criterion,
                          boundary_weight=1.0, defect_weight=1.0,
                          feature_mask_rate=0.0,
                          lambda_smooth=0.0, lambda_stress=0.0,
-                         lambda_connected=0.0, stress_dim=18):
+                         lambda_connected=0.0, stress_dim=18, scaler=None):
     """Training epoch with defect-centric sub-graph sampling."""
     model.train()
     total_loss = 0.0
@@ -540,6 +545,7 @@ def train_epoch_subgraph(model, train_data, sampler, optimizer, criterion,
     all_logits, all_targets = [], []
     use_node_weights = (boundary_weight > 1.0 or defect_weight > 1.0)
     n_batches = 0
+    use_amp = scaler is not None
 
     for graph in train_data:
         subgraphs = sampler.sample(graph)
@@ -552,32 +558,38 @@ def train_epoch_subgraph(model, train_data, sampler, optimizer, criterion,
             if feature_mask_rate > 0:
                 x = mask_features(x, feature_mask_rate)
             ei, ea = drop_edge(sg.edge_index, sg.edge_attr, drop_edge_rate) if drop_edge_rate > 0 else (sg.edge_index, sg.edge_attr)
-            out = model(x, ei, ea, None)
-            if use_node_weights:
-                node_w = build_node_weights(sg, boundary_weight, defect_weight)
-                loss = _compute_weighted_loss(criterion, out, sg.y, node_w)
+            with torch.amp.autocast('cuda', enabled=use_amp):
+                out = model(x, ei, ea, None)
+                if use_node_weights:
+                    node_w = build_node_weights(sg, boundary_weight, defect_weight)
+                    loss = _compute_weighted_loss(criterion, out, sg.y, node_w)
+                else:
+                    loss = criterion(out, sg.y)
+                # Physics-informed losses
+                if lambda_smooth > 0:
+                    l_s = spatial_smoothness_loss(out, ei)
+                    loss = loss + lambda_smooth * l_s
+                    total_physics['smooth'] += l_s.item()
+                if lambda_stress > 0:
+                    l_st = stress_gradient_loss(out, x, ei, stress_dim=stress_dim)
+                    loss = loss + lambda_stress * l_st
+                    total_physics['stress'] += l_st.item()
+                if lambda_connected > 0:
+                    l_c = connected_component_penalty(out, ei)
+                    loss = loss + lambda_connected * l_c
+                    total_physics['connected'] += l_c.item()
+            if use_amp:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                loss = criterion(out, sg.y)
-            # Physics-informed losses
-            if lambda_smooth > 0:
-                l_s = spatial_smoothness_loss(out, ei)
-                loss = loss + lambda_smooth * l_s
-                total_physics['smooth'] += l_s.item()
-            if lambda_stress > 0:
-                l_st = stress_gradient_loss(out, x, ei, stress_dim=stress_dim)
-                loss = loss + lambda_stress * l_st
-                total_physics['stress'] += l_st.item()
-            if lambda_connected > 0:
-                l_c = connected_component_penalty(out, ei)
-                loss = loss + lambda_connected * l_c
-                total_physics['connected'] += l_c.item()
-            loss.backward()
-            optimizer.step()
+                loss.backward()
+                optimizer.step()
 
             n = sg.y.shape[0]
             total_loss += loss.item() * n
             total_nodes += n
-            all_logits.append(out.detach())
+            all_logits.append(out.detach().float())
             all_targets.append(sg.y.detach())
             n_batches += 1
 
@@ -593,7 +605,7 @@ def train_epoch_subgraph(model, train_data, sampler, optimizer, criterion,
 
 
 @torch.no_grad()
-def eval_epoch(model, loader, criterion, device, num_classes=2,
+def eval_epoch(model, loader, criterion, device, num_classes=2, use_amp=False,
                task='node_cls', reg_weight=1.0, reg_norm_scale=5000.0):
     model.eval()
     total_loss = 0.0
@@ -602,16 +614,17 @@ def eval_epoch(model, loader, criterion, device, num_classes=2,
 
     for batch in loader:
         batch = batch.to(device)
-        raw_out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
-        if isinstance(raw_out, tuple):
-            out, reg_out = raw_out
-            reg_gt = compute_batch_centroids(batch, reg_norm_scale)
-            reg_sq_errors.append(((reg_out - reg_gt) ** 2).mean(dim=1))
-        else:
-            out = raw_out
-        loss = criterion(out, batch.y)
+        with torch.amp.autocast('cuda', enabled=use_amp):
+            raw_out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+            if isinstance(raw_out, tuple):
+                out, reg_out = raw_out
+                reg_gt = compute_batch_centroids(batch, reg_norm_scale)
+                reg_sq_errors.append(((reg_out - reg_gt) ** 2).mean(dim=1))
+            else:
+                out = raw_out
+            loss = criterion(out, batch.y)
         total_loss += loss.item() * batch.num_graphs
-        all_logits.append(out)
+        all_logits.append(out.float())
         all_targets.append(batch.y)
 
     avg_loss = total_loss / len(loader.dataset)
@@ -643,16 +656,20 @@ def train(args, train_data, val_data, fold=None):
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     # Data loaders
+    nw = getattr(args, 'num_workers', 0)
+    pin = nw > 0 and device.type == 'cuda'
+    loader_kwargs = dict(num_workers=nw, pin_memory=pin,
+                         persistent_workers=(nw > 0))
     if multi_gpu:
         train_sampler = torch.utils.data.distributed.DistributedSampler(
             train_data, num_replicas=world_size, rank=rank, shuffle=True)
         train_loader = DataLoader(train_data, batch_size=args.batch_size,
-                                  sampler=train_sampler, num_workers=0)
+                                  sampler=train_sampler, **loader_kwargs)
     else:
         train_loader = DataLoader(train_data, batch_size=args.batch_size,
-                                  shuffle=True, num_workers=0)
+                                  shuffle=True, **loader_kwargs)
     val_loader = DataLoader(val_data, batch_size=args.batch_size,
-                            shuffle=False, num_workers=0)
+                            shuffle=False, **loader_kwargs)
 
     # Model — auto-detect num_classes from labels
     sample = train_data[0]
@@ -714,6 +731,13 @@ def train(args, train_data, val_data, fold=None):
                     frozen += 1
         if is_main:
             print("Frozen: %d params (first %d conv layers)" % (frozen, freeze_n))
+
+    # torch.compile optimization
+    if getattr(args, 'compile', False) and hasattr(torch, 'compile'):
+        compile_mode = getattr(args, 'compile_mode', 'reduce-overhead')
+        model = torch.compile(model, mode=compile_mode)
+        if is_main:
+            print("torch.compile: mode=%s" % compile_mode)
 
     if multi_gpu:
         model = DDP(model, device_ids=[rank], find_unused_parameters=False)
@@ -810,6 +834,12 @@ def train(args, train_data, val_data, fold=None):
             print("Physics loss: %s (stress_dim=%d)" % (
                 ', '.join(physics_parts), getattr(args, 'stress_dim', 18)))
 
+    # AMP (mixed precision)
+    use_amp = getattr(args, 'amp', False) and device.type == 'cuda'
+    scaler = torch.amp.GradScaler('cuda') if use_amp else None
+    if is_main and use_amp:
+        print("AMP: Mixed precision (FP16) enabled")
+
     # Logging (main process only)
     fold_str = '_fold%d' % fold if fold is not None else ''
     gpu_suffix = '_ddp%d' % world_size if multi_gpu else ''
@@ -855,7 +885,7 @@ def train(args, train_data, val_data, fold=None):
                 boundary_weight=bw, defect_weight=dw,
                 feature_mask_rate=fm_rate,
                 lambda_smooth=ls, lambda_stress=lst,
-                lambda_connected=lc, stress_dim=sd)
+                lambda_connected=lc, stress_dim=sd, scaler=scaler)
         else:
             train_m = train_epoch(model, train_loader, optimizer, criterion, device,
                                    num_classes=num_classes,
@@ -866,11 +896,12 @@ def train(args, train_data, val_data, fold=None):
                                    lambda_smooth=ls, lambda_stress=lst,
                                    lambda_connected=lc,
                                    lambda_eq=getattr(args, 'physics_lambda_eq', 0.0),
-                                   stress_dim=sd,
+                                   stress_dim=sd, scaler=scaler,
                                    task=task,
                                    reg_weight=getattr(args, 'reg_weight', 1.0))
         val_m = eval_epoch(model, val_loader, criterion, device,
-                           num_classes=num_classes, task=task,
+                           num_classes=num_classes, use_amp=use_amp,
+                           task=task,
                            reg_weight=getattr(args, 'reg_weight', 1.0))
         scheduler.step()
         elapsed = time.time() - t0
@@ -1051,7 +1082,7 @@ def main():
     parser.add_argument('--output_dir', type=str, default='runs')
     # Model
     parser.add_argument('--arch', type=str, default='gat',
-                        choices=['gcn', 'gat', 'gatv2', 'gin', 'sage', 'lgsta', 'meshgnn', 'gps', 'multiscale', 'transolver'])
+                        choices=['gcn', 'gat', 'gatv2', 'gin', 'sage', 'lgsta', 'meshgnn', 'gps', 'multiscale', 'transolver', 'mamba'])
     parser.add_argument('--task', type=str, default='node_cls',
                         choices=['node_cls', 'multitask'],
                         help='node_cls: node classification only; '
@@ -1128,6 +1159,16 @@ def main():
     # Multi-GPU
     parser.add_argument('--multi_gpu', action='store_true', default=False,
                         help='Enable DDP multi-GPU (use with torchrun)')
+    # Performance
+    parser.add_argument('--amp', action='store_true', default=False,
+                        help='Enable mixed precision (FP16) training')
+    parser.add_argument('--compile', action='store_true', default=False,
+                        help='Enable torch.compile for model optimization')
+    parser.add_argument('--compile_mode', type=str, default='reduce-overhead',
+                        choices=['default', 'reduce-overhead', 'max-autotune'],
+                        help='torch.compile mode')
+    parser.add_argument('--num_workers', type=int, default=0,
+                        help='DataLoader num_workers (0=main process)')
     # Misc
     parser.add_argument('--log_every', type=int, default=10)
     parser.add_argument('--seed', type=int, default=42)

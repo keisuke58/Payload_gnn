@@ -1137,29 +1137,25 @@ def inject_mass_scaling_inp(inp_path, dt_target):
 
 def apply_thermal_field(model, assembly, inst_inner, inst_core, inst_outer,
                          step_name):
-    """Predefined temperature field for ascent heating."""
-    # Inner skin: TEMP_INNER
-    nodes_inner = inst_inner.nodes
-    if len(nodes_inner) > 0:
-        nset = assembly.Set(nodes=nodes_inner, name='Set-ThermalInner')
-        model.Temperature(name='Temp-Inner', createStepName=step_name,
-                           region=nset, magnitudes=(TEMP_INNER,))
+    """Predefined temperature field for pre-launch ground inspection.
 
-    # Core: TEMP_CORE
-    nodes_core = inst_core.nodes
-    if len(nodes_core) > 0:
-        nset = assembly.Set(nodes=nodes_core, name='Set-ThermalCore')
-        model.Temperature(name='Temp-Core', createStepName=step_name,
-                           region=nset, magnitudes=(TEMP_CORE,))
+    Temperatures are set at Initial step so that thermal equilibrium
+    (residual cure stress) is established before the GW Explicit step.
+    No temperature ramp during Step-Wave.
+    """
+    temp_pairs = [
+        (inst_inner, TEMP_INNER, 'Set-ThermalInner', 'Temp-Inner'),
+        (inst_core, TEMP_CORE, 'Set-ThermalCore', 'Temp-Core'),
+        (inst_outer, TEMP_OUTER, 'Set-ThermalOuter', 'Temp-Outer'),
+    ]
+    for inst, temp, set_name, temp_name in temp_pairs:
+        nodes = inst.nodes
+        if len(nodes) > 0:
+            nset = assembly.Set(nodes=nodes, name=set_name)
+            model.Temperature(name=temp_name, createStepName='Initial',
+                               region=nset, magnitudes=(temp,))
 
-    # Outer skin: TEMP_OUTER
-    nodes_outer = inst_outer.nodes
-    if len(nodes_outer) > 0:
-        nset = assembly.Set(nodes=nodes_outer, name='Set-ThermalOuter')
-        model.Temperature(name='Temp-Outer', createStepName=step_name,
-                           region=nset, magnitudes=(TEMP_OUTER,))
-
-    print("Thermal: inner=%.0f, core=%.0f, outer=%.0f C" %
+    print("Thermal (Initial): inner=%.0f, core=%.0f, outer=%.0f C" %
           (TEMP_INNER, TEMP_CORE, TEMP_OUTER))
 
 
