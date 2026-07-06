@@ -18,7 +18,8 @@
       "Bash(LD_LIBRARY_PATH=\"\" /usr/bin/scp /home/nishioka/Payload2026/src/generate_czm_sector12.py frontale02:/home/nishioka/Payload2026/src/generate_czm_sector12.py)",
       "Bash(LD_LIBRARY_PATH=\"\" /usr/bin/ssh frontale04 \"tail -5 ~/Payload2026/abaqus_work/Job-GW-Fair-Test-H3.sta 2>/dev/null\")",
       "Bash(ls -1d /home/nishioka/Payload2026/papers/repos/*/)",
-      "WebSearch"
+      "WebSearch",
+      "Read(//tmp/**)"
     ]
   }
 }
